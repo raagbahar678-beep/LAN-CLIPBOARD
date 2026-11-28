@@ -68,6 +68,9 @@ import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -172,6 +175,66 @@ fun askBatteryExemption(a: Activity, prefs: SharedPreferences) {
 
 // ───────────────────────── core engine ─────────────────────────
 
+// One row of the text list that is shown on screen (only the newest few are ever kept in memory).
+class RecentLog(val index: Int, val offset: Long, val len: Long, val preview: String)
+
+// Very compact, fast set of 64-bit fingerprints. Used to spot duplicate texts without keeping the texts in memory.
+class LongSet(expected: Int) {
+    private var table: LongArray = LongArray(1024)
+    private var count = 0
+
+    init {
+        var c = 1024
+        while (c.toLong() * 6L < expected.toLong() * 10L) c = c shl 1
+        table = LongArray(c)
+    }
+
+    private fun slot(h: Long, mask: Int): Int = ((h xor (h ushr 32)).toInt()) and mask
+
+    fun contains(raw: Long): Boolean {
+        val h = if (raw == 0L) 1L else raw
+        val mask = table.size - 1
+        var i = slot(h, mask)
+        while (true) {
+            val v = table[i]
+            if (v == 0L) return false
+            if (v == h) return true
+            i = (i + 1) and mask
+        }
+    }
+
+    fun add(raw: Long) {
+        val h = if (raw == 0L) 1L else raw
+        if ((count + 1).toLong() * 10L > table.size.toLong() * 6L) grow()
+        val mask = table.size - 1
+        var i = slot(h, mask)
+        while (true) {
+            val v = table[i]
+            if (v == 0L) {
+                table[i] = h
+                count++
+                return
+            }
+            if (v == h) return
+            i = (i + 1) and mask
+        }
+    }
+
+    private fun grow() {
+        val old = table
+        val nt = LongArray(old.size * 2)
+        val mask = nt.size - 1
+        for (v in old) {
+            if (v != 0L) {
+                var i = slot(v, mask)
+                while (nt[i] != 0L) i = (i + 1) and mask
+                nt[i] = v
+            }
+        }
+        table = nt
+    }
+}
+
 class Core(val ctx: Context) {
     val handler = Handler(Looper.getMainLooper())
     val prefs: SharedPreferences = ctx.getSharedPreferences("lanclip", Context.MODE_PRIVATE)
@@ -179,8 +242,19 @@ class Core(val ctx: Context) {
     val peers = ConcurrentHashMap<String, Peer>()
     val staged = ArrayList<OutItem>()
     val inbox = ArrayList<Batch>()
-    val textLog = ArrayList<String>()
-    val textLogFile: File = File(ctx.filesDir, "textlog.json")
+    // ---- text list: stored on disk, so it stays fast with hundreds of MB / GB of text ----
+    val logExec: ExecutorService = Executors.newSingleThreadExecutor()
+    val logDat: File = File(ctx.filesDir, "textlog.dat")
+    val logIdx: File = File(ctx.filesDir, "textlog.idx")
+    private var logHashes = LongSet(0)
+    private var logSize = 0L
+    private var logN = 0
+    private val recentBuf = ArrayList<RecentLog>()
+    @Volatile var logCount: Int = 0
+    @Volatile var recentLog: List<RecentLog> = emptyList()
+    @Volatile var logLoading: Boolean = true
+    private val logChangeScheduled = AtomicBoolean(false)
+    private val savingLog = AtomicBoolean(false)
     val inboxDir: File = File(ctx.filesDir, "inbox")
     val myId: String = loadId()
     @Volatile var myName: String = prefs.getString("name", null) ?: (Build.MODEL ?: "Android")
@@ -210,7 +284,7 @@ class Core(val ctx: Context) {
     init {
         inboxDir.mkdirs()
         loadState()
-        loadTextLog()
+        logExec.execute { loadLog() }
         loadPeers()
     }
 
@@ -769,40 +843,262 @@ class Core(val ctx: Context) {
         changed()
     }
 
-    // ---- text list: every received text is appended one after the other ----
+    // =====================================================================
+    // TEXT LIST (disk based, never blocks the screen)
+    //   textlog.dat : [8 bytes length][text bytes] ... one record after another
+    //   textlog.idx : [8 bytes offset][8 bytes fingerprint] per record
+    // Only the fingerprints (8 bytes per text) and the newest 100 previews live in memory.
+    // All work happens on one background thread (logExec).
+    // =====================================================================
 
-    private fun isDuplicateText(t: String): Boolean {
-        val k = t.trim()
-        for (x in textLog) {
-            if (x.trim() == k) return true
+    // Called on the main thread; returns immediately.
+    private fun logTexts(b: Batch) {
+        val files = ArrayList<File>()
+        for (it2 in b.items) {
+            if (it2.isText) files.add(File(it2.path))
         }
-        return false
+        if (files.isEmpty()) return
+        logExec.execute {
+            var dup = false
+            var added = false
+            for (f in files) {
+                try {
+                    val r = addLogFile(f)
+                    if (r == 0) added = true
+                    if (r == 1) dup = true
+                } catch (e: Exception) {
+                }
+            }
+            if (dup) handler.post { notifyDuplicate() }
+            if (added || dup) publishLog()
+        }
     }
 
-    private fun logTexts(b: Batch) {
-        var added = false
-        var dup = false
-        for (it2 in b.items) {
-            if (!it2.isText || it2.size > 500000L) continue
+    // 0 = added, 1 = duplicate, 2 = skipped (empty / missing)
+    private fun addLogFile(f: File): Int {
+        if (!f.exists()) return 2
+        val h = hashText(f)
+        if (h == 0L) return 2
+        if (logHashes.contains(h)) return 1
+        appendRecord(f, h)
+        return 0
+    }
+
+    // Fingerprint of a text. Small texts ignore spaces/new-lines at the start and end. Big texts are read in pieces.
+    private fun hashText(f: File): Long {
+        val md = MessageDigest.getInstance("SHA-256")
+        if (f.length() <= 65536L) {
+            val s = String(f.readBytes(), Charsets.UTF_8).trim()
+            if (s.isEmpty()) return 0L
+            md.update(s.toByteArray(Charsets.UTF_8))
+        } else {
+            val ins = FileInputStream(f)
             try {
-                val f = File(it2.path)
-                if (!f.exists()) continue
-                val t = String(f.readBytes(), Charsets.UTF_8)
-                if (t.trim().isEmpty()) continue
-                if (isDuplicateText(t)) {
-                    dup = true
-                } else {
-                    textLog.add(t)
-                    added = true
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
                 }
-            } catch (e: Exception) {
+            } finally {
+                ins.close()
             }
         }
-        if (added) saveTextLog()
-        if (dup) notifyDuplicate()
+        val d = md.digest()
+        var h = 0L
+        for (k in 0 until 8) h = (h shl 8) or (d[k].toLong() and 0xFFL)
+        return if (h == 0L) 1L else h
     }
 
-    // Shows a "duplicate" message for only 0.5 seconds.
+    private fun previewOf(b: ByteArray, len: Long): String {
+        var s = String(b, Charsets.UTF_8).replace("\r", " ").replace("\n", " ").trim()
+        if (s.length > 80) s = s.substring(0, 80) + "..."
+        if (len > 100000L) s += "   [" + fmtSize(len) + "]"
+        return s
+    }
+
+    private fun appendRecord(f: File, h: Long) {
+        val off = logSize
+        val len = f.length()
+        try {
+            val bo = BufferedOutputStream(FileOutputStream(logDat, true), 65536)
+            try {
+                bo.write(ByteBuffer.allocate(8).putLong(len).array())
+                val ins = FileInputStream(f)
+                try {
+                    val buf = ByteArray(65536)
+                    var left = len
+                    while (left > 0L) {
+                        val r = ins.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                        if (r < 0) throw IOException("text file ended early")
+                        bo.write(buf, 0, r)
+                        left -= r.toLong()
+                    }
+                } finally {
+                    ins.close()
+                }
+                bo.flush()
+            } finally {
+                bo.close()
+            }
+            val io = FileOutputStream(logIdx, true)
+            try {
+                io.write(ByteBuffer.allocate(16).putLong(off).putLong(h).array())
+            } finally {
+                io.close()
+            }
+        } catch (e: Exception) {
+            try {
+                val raf = RandomAccessFile(logDat, "rw")
+                try {
+                    raf.setLength(off)
+                } finally {
+                    raf.close()
+                }
+            } catch (e2: Exception) {
+            }
+            throw e
+        }
+        logSize = off + 8L + len
+        logHashes.add(h)
+        val pb = ByteArray(minOf(len, 400L).toInt())
+        try {
+            val pin = FileInputStream(f)
+            try {
+                var got = 0
+                while (got < pb.size) {
+                    val r = pin.read(pb, got, pb.size - got)
+                    if (r < 0) break
+                    got += r
+                }
+            } finally {
+                pin.close()
+            }
+        } catch (e: Exception) {
+        }
+        recentBuf.add(RecentLog(logN, off, len, previewOf(pb, len)))
+        while (recentBuf.size > 100) recentBuf.removeAt(0)
+        logN++
+    }
+
+    // Copies the small state to the screen (cheap) and asks for a redraw, at most ~5 times a second.
+    private fun publishLog() {
+        recentLog = ArrayList(recentBuf)
+        logCount = logN
+        if (logChangeScheduled.compareAndSet(false, true)) {
+            handler.postDelayed({
+                logChangeScheduled.set(false)
+                onChange?.invoke()
+            }, 200L)
+        }
+    }
+
+    // Runs once at start-up on the background thread.
+    private fun loadLog() {
+        try {
+            var n = (logIdx.length() / 16L).toInt()
+            var end = 0L
+            val datLen = logDat.length()
+            // repair after a crash: drop records whose text is not completely on disk
+            if (n > 0) {
+                val ri = RandomAccessFile(logIdx, "r")
+                val rd = RandomAccessFile(logDat, "r")
+                try {
+                    var searching = true
+                    while (searching && n > 0) {
+                        ri.seek((n - 1).toLong() * 16L)
+                        val off = ri.readLong()
+                        var good = false
+                        if (off >= 0L && off + 8L <= datLen) {
+                            rd.seek(off)
+                            val len = rd.readLong()
+                            if (len >= 0L && off + 8L + len <= datLen) {
+                                end = off + 8L + len
+                                good = true
+                            }
+                        }
+                        if (good) searching = false else n--
+                    }
+                } finally {
+                    ri.close()
+                    rd.close()
+                }
+            }
+            if (logIdx.exists() && logIdx.length() != n.toLong() * 16L) {
+                val raf = RandomAccessFile(logIdx, "rw")
+                try {
+                    raf.setLength(n.toLong() * 16L)
+                } finally {
+                    raf.close()
+                }
+            }
+            if (logDat.exists() && logDat.length() != end) {
+                val raf = RandomAccessFile(logDat, "rw")
+                try {
+                    raf.setLength(end)
+                } finally {
+                    raf.close()
+                }
+            }
+            logSize = end
+            logN = n
+            val hs = LongSet(n)
+            if (n > 0) {
+                val di = DataInputStream(BufferedInputStream(FileInputStream(logIdx), 1 shl 20))
+                try {
+                    for (k in 0 until n) {
+                        di.readLong()
+                        hs.add(di.readLong())
+                    }
+                } finally {
+                    di.close()
+                }
+            }
+            logHashes = hs
+            recentBuf.clear()
+            if (n > 0) {
+                val ri = RandomAccessFile(logIdx, "r")
+                val rd = RandomAccessFile(logDat, "r")
+                try {
+                    for (k in maxOf(0, n - 100) until n) {
+                        ri.seek(k.toLong() * 16L)
+                        val off = ri.readLong()
+                        rd.seek(off)
+                        val len = rd.readLong()
+                        val pb = ByteArray(minOf(len, 400L).toInt())
+                        rd.readFully(pb)
+                        recentBuf.add(RecentLog(k, off, len, previewOf(pb, len)))
+                    }
+                } finally {
+                    ri.close()
+                    rd.close()
+                }
+            }
+        } catch (e: Exception) {
+        }
+        // texts saved by the earlier (small) version of this feature
+        try {
+            val old = File(ctx.filesDir, "textlog.json")
+            if (old.exists()) {
+                val arr = JSONArray(old.readText(Charsets.UTF_8))
+                val tmp = File(ctx.cacheDir, "textlog_migrate.tmp")
+                for (k in 0 until arr.length()) {
+                    try {
+                        tmp.writeText(arr.getString(k), Charsets.UTF_8)
+                        addLogFile(tmp)
+                    } catch (e: Exception) {
+                    }
+                }
+                tmp.delete()
+                old.delete()
+            }
+        } catch (e: Exception) {
+        }
+        logLoading = false
+        publishLog()
+    }
+
+    // Shows a "duplicate" message for only 0.5 seconds (main thread).
     private fun notifyDuplicate() {
         status("Duplicate text - not added to the list")
         try {
@@ -818,38 +1114,125 @@ class Core(val ctx: Context) {
         }
     }
 
+    private fun toastMain(m: String) {
+        handler.post {
+            try {
+                Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+            }
+        }
+    }
+
     fun clearTextLog() {
-        textLog.clear()
-        saveTextLog()
-        changed()
-        status("Text list cleared.")
-    }
-
-    fun removeTextAt(i: Int) {
-        if (i >= 0 && i < textLog.size) {
-            textLog.removeAt(i)
-            saveTextLog()
-            changed()
+        logExec.execute {
+            try {
+                logDat.delete()
+                logIdx.delete()
+            } catch (e: Exception) {
+            }
+            logHashes = LongSet(0)
+            logSize = 0L
+            logN = 0
+            recentBuf.clear()
+            publishLog()
+            status("Text list cleared.")
         }
     }
 
-    fun textLogAsString(): String = textLog.joinToString("\n\n")
-
-    fun saveTextLog() {
-        try {
-            val arr = JSONArray()
-            for (t in textLog) arr.put(t)
-            textLogFile.writeText(arr.toString(), Charsets.UTF_8)
-        } catch (e: Exception) {
+    // Puts one text from the list on the clipboard (read from disk in the background).
+    fun copyLogEntry(offset: Long, len: Long) {
+        if (len > 500000L) {
+            toastMain("This text is too big for the clipboard (" + fmtSize(len) + "). Use Save Texts.")
+            return
+        }
+        pool.execute {
+            try {
+                val raf = RandomAccessFile(logDat, "r")
+                try {
+                    raf.seek(offset + 8L)
+                    val bytes = ByteArray(len.toInt())
+                    raf.readFully(bytes)
+                    val s = String(bytes, Charsets.UTF_8)
+                    handler.post {
+                        setClipboardText(s)
+                        try {
+                            Toast.makeText(ctx, "Copied! Now long-press in any app and tap Paste", Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) {
+                        }
+                    }
+                } finally {
+                    raf.close()
+                }
+            } catch (e: Exception) {
+                toastMain("Could not read that text")
+            }
         }
     }
 
-    private fun loadTextLog() {
-        try {
-            if (!textLogFile.exists()) return
-            val a = JSONArray(textLogFile.readText(Charsets.UTF_8))
-            for (k in 0 until a.length()) textLog.add(a.getString(k))
-        } catch (e: Exception) {
+    // Streams the whole list into the file you picked, in pieces, with progress. Never loads it all into memory.
+    fun saveLogTo(u: Uri) {
+        if (!savingLog.compareAndSet(false, true)) {
+            toastMain("Already saving...")
+            return
+        }
+        logExec.execute {
+            val limit = logSize
+            val n = logN
+            pool.execute {
+                var err = ""
+                try {
+                    val os = ctx.contentResolver.openOutputStream(u, "wt")
+                    if (os == null) throw IOException("cannot open the file")
+                    val out = BufferedOutputStream(os, 262144)
+                    val din = DataInputStream(BufferedInputStream(FileInputStream(logDat), 262144))
+                    try {
+                        val buf = ByteArray(262144)
+                        val sep = "\n\n".toByteArray(Charsets.UTF_8)
+                        var pos = 0L
+                        var first = true
+                        var lastPct = -1
+                        while (pos < limit) {
+                            val len = din.readLong()
+                            pos += 8L
+                            if (!first) out.write(sep)
+                            first = false
+                            var rem = len
+                            while (rem > 0L) {
+                                val r = din.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                                if (r < 0) throw IOException("text list ended early")
+                                out.write(buf, 0, r)
+                                rem -= r.toLong()
+                                pos += r.toLong()
+                            }
+                            val pct = if (limit > 0L) ((pos * 100L) / limit).toInt() else 100
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                status("Saving texts: " + pct.toString() + "%")
+                            }
+                        }
+                        out.flush()
+                    } finally {
+                        try {
+                            din.close()
+                        } catch (e: Exception) {
+                        }
+                        try {
+                            out.close()
+                        } catch (e: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    err = e.message ?: "error"
+                }
+                savingLog.set(false)
+                if (err.isEmpty()) {
+                    status("Saved " + n.toString() + " text(s)  -  " + fmtSize(limit))
+                    toastMain("Saved " + n.toString() + " text(s)  -  " + fmtSize(limit))
+                } else {
+                    status("Save failed: " + err)
+                    toastMain("Save failed: " + err)
+                }
+            }
         }
     }
 
@@ -2460,11 +2843,11 @@ class MainActivity : Activity() {
                 } else if (r.kind == 2) {
                     core.removeStaged(r.ref)
                 } else if (r.kind == 5) {
-                    val ix = r.ref.toIntOrNull()
-                    if (ix != null && ix >= 0 && ix < core.textLog.size) {
-                        core.setClipboardText(core.textLog[ix])
-                        toast("Copied! Now long-press in any app and tap Paste")
+                    var found: RecentLog? = null
+                    for (x in core.recentLog) {
+                        if (x.index.toString() == r.ref) found = x
                     }
+                    if (found != null) core.copyLogEntry(found.offset, found.len)
                 } else if (r.kind == 3) {
                     val bb = core.findBatch(r.ref)
                     if (bb != null) {
@@ -2478,20 +2861,7 @@ class MainActivity : Activity() {
             }
         }
         listView.setOnItemLongClickListener { _, _, pos, _ ->
-            if (pos >= 0 && pos < rows.size && rows[pos].kind == 5) {
-                val ix = rows[pos].ref.toIntOrNull() ?: -1
-                AlertDialog.Builder(this)
-                    .setTitle("Delete this text?")
-                    .setMessage("It is removed from the saved text list only.")
-                    .setPositiveButton("Delete") { _, _ ->
-                        core.removeTextAt(ix)
-                        lastSig = ""
-                        refresh()
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-                true
-            } else if (pos >= 0 && pos < rows.size && rows[pos].kind == 1) {
+            if (pos >= 0 && pos < rows.size && rows[pos].kind == 1) {
                 val pid = rows[pos].ref
                 val p = core.peers[pid]
                 if (p != null) {
@@ -2563,14 +2933,18 @@ class MainActivity : Activity() {
             val t = df.format(Date(b.time))
             list.add(Row(3, "⬇  From " + b.from + "  -  " + files.toString() + " file(s), " + texts.toString() + " text  -  " + fmtSize(bytes) + "  -  " + t, b.id))
         }
-        list.add(Row(0, "TEXT LIST (" + core.textLog.size.toString() + ")  -  tap = copy, long-press = delete", ""))
-        if (core.textLog.isEmpty()) {
+        val lc = core.logCount
+        val recent = core.recentLog
+        var head = "TEXT LIST (" + lc.toString() + ")"
+        if (core.logLoading) head += " - loading..."
+        head += "  -  tap = copy"
+        if (lc > recent.size) head += "  -  showing newest " + recent.size.toString()
+        list.add(Row(0, head, ""))
+        if (lc == 0 && !core.logLoading) {
             list.add(Row(4, "Received texts are added here one after the other.", ""))
         }
-        for ((ti, tx) in core.textLog.withIndex()) {
-            var pv = tx.replace("\n", " ")
-            if (pv.length > 80) pv = pv.substring(0, 80) + "..."
-            list.add(Row(5, (ti + 1).toString() + ".  " + pv, ti.toString()))
+        for (rl in recent) {
+            list.add(Row(5, (rl.index + 1).toString() + ".  " + rl.preview, rl.index.toString()))
         }
         val sb = StringBuilder()
         for (r in list) {
@@ -2685,17 +3059,8 @@ class MainActivity : Activity() {
         } else if (requestCode == REQ_SAVE_TEXTS) {
             val u = data.data
             if (u != null) {
-                try {
-                    val os = contentResolver.openOutputStream(u, "wt")
-                    if (os != null) {
-                        os.use { it.write(core.textLogAsString().toByteArray(Charsets.UTF_8)) }
-                        toast("Saved " + core.textLog.size.toString() + " text(s)")
-                    } else {
-                        toast("Could not save the file")
-                    }
-                } catch (e: Exception) {
-                    toast("Save failed: " + e.message)
-                }
+                toast("Saving in the background...")
+                core.saveLogTo(u)
             }
         } else if (requestCode == REQ_FOLDER) {
             val u = data.data
@@ -2776,7 +3141,11 @@ class MainActivity : Activity() {
 
     // Opens Android's "save as" screen: you choose the place and type the file name.
     private fun saveTextsDialog() {
-        if (core.textLog.isEmpty()) {
+        if (core.logLoading) {
+            toast("Still loading the text list, try again in a moment")
+            return
+        }
+        if (core.logCount == 0) {
             toast("No texts to save yet")
             return
         }
@@ -2792,17 +3161,15 @@ class MainActivity : Activity() {
     }
 
     private fun clearTextsDialog() {
-        if (core.textLog.isEmpty()) {
+        if (core.logCount == 0) {
             toast("Text list is already empty")
             return
         }
         AlertDialog.Builder(this)
             .setTitle("Clear all texts?")
-            .setMessage("This removes all " + core.textLog.size.toString() + " text(s) from the list. Use Save Texts first if you want to keep them.")
+            .setMessage("This removes all " + core.logCount.toString() + " text(s) from the list. Use Save Texts first if you want to keep them.")
             .setPositiveButton("Clear") { _, _ ->
                 core.clearTextLog()
-                lastSig = ""
-                refresh()
             }
             .setNegativeButton("Cancel", null)
             .show()
