@@ -179,6 +179,8 @@ class Core(val ctx: Context) {
     val peers = ConcurrentHashMap<String, Peer>()
     val staged = ArrayList<OutItem>()
     val inbox = ArrayList<Batch>()
+    val textLog = ArrayList<String>()
+    val textLogFile: File = File(ctx.filesDir, "textlog.json")
     val inboxDir: File = File(ctx.filesDir, "inbox")
     val myId: String = loadId()
     @Volatile var myName: String = prefs.getString("name", null) ?: (Build.MODEL ?: "Android")
@@ -208,6 +210,7 @@ class Core(val ctx: Context) {
     init {
         inboxDir.mkdirs()
         loadState()
+        loadTextLog()
         loadPeers()
     }
 
@@ -762,7 +765,92 @@ class Core(val ctx: Context) {
         }
         putBatchOnClipboard(b)
         status("Received from " + b.from + ": " + files.toString() + " file(s), " + texts.toString() + " text(s). Now long-press in any app and tap Paste.")
+        logTexts(b)
         changed()
+    }
+
+    // ---- text list: every received text is appended one after the other ----
+
+    private fun isDuplicateText(t: String): Boolean {
+        val k = t.trim()
+        for (x in textLog) {
+            if (x.trim() == k) return true
+        }
+        return false
+    }
+
+    private fun logTexts(b: Batch) {
+        var added = false
+        var dup = false
+        for (it2 in b.items) {
+            if (!it2.isText || it2.size > 500000L) continue
+            try {
+                val f = File(it2.path)
+                if (!f.exists()) continue
+                val t = String(f.readBytes(), Charsets.UTF_8)
+                if (t.trim().isEmpty()) continue
+                if (isDuplicateText(t)) {
+                    dup = true
+                } else {
+                    textLog.add(t)
+                    added = true
+                }
+            } catch (e: Exception) {
+            }
+        }
+        if (added) saveTextLog()
+        if (dup) notifyDuplicate()
+    }
+
+    // Shows a "duplicate" message for only 0.5 seconds.
+    private fun notifyDuplicate() {
+        status("Duplicate text - not added to the list")
+        try {
+            val t = Toast.makeText(ctx, "Duplicate text - not added", Toast.LENGTH_SHORT)
+            t.show()
+            handler.postDelayed({
+                try {
+                    t.cancel()
+                } catch (e: Exception) {
+                }
+            }, 500L)
+        } catch (e: Exception) {
+        }
+    }
+
+    fun clearTextLog() {
+        textLog.clear()
+        saveTextLog()
+        changed()
+        status("Text list cleared.")
+    }
+
+    fun removeTextAt(i: Int) {
+        if (i >= 0 && i < textLog.size) {
+            textLog.removeAt(i)
+            saveTextLog()
+            changed()
+        }
+    }
+
+    fun textLogAsString(): String = textLog.joinToString("\n\n")
+
+    fun saveTextLog() {
+        try {
+            val arr = JSONArray()
+            for (t in textLog) arr.put(t)
+            textLogFile.writeText(arr.toString(), Charsets.UTF_8)
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun loadTextLog() {
+        try {
+            if (!textLogFile.exists()) return
+            val a = JSONArray(textLogFile.readText(Charsets.UTF_8))
+            for (k in 0 until a.length()) textLog.add(a.getString(k))
+        } catch (e: Exception) {
+        }
     }
 
     private fun applyTextToClipboard(b: Batch) {
@@ -2193,6 +2281,7 @@ class MainActivity : Activity() {
     private var lastSig = ""
     private val REQ_FILES = 11
     private val REQ_FOLDER = 12
+    private val REQ_SAVE_TEXTS = 13
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         try {
             core.sendCurrentClipboard(this)
@@ -2336,6 +2425,12 @@ class MainActivity : Activity() {
         row2.addView(autoBtn)
         root.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        val row4 = LinearLayout(this)
+        row4.orientation = LinearLayout.HORIZONTAL
+        row4.addView(mkBtn("Save Texts") { saveTextsDialog() })
+        row4.addView(mkBtn("Clear Texts") { clearTextsDialog() })
+        root.addView(row4, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         val row3 = LinearLayout(this)
         row3.orientation = LinearLayout.HORIZONTAL
         detectBtn = mkBtn("") { toggleDetect() }
@@ -2364,6 +2459,12 @@ class MainActivity : Activity() {
                     refresh()
                 } else if (r.kind == 2) {
                     core.removeStaged(r.ref)
+                } else if (r.kind == 5) {
+                    val ix = r.ref.toIntOrNull()
+                    if (ix != null && ix >= 0 && ix < core.textLog.size) {
+                        core.setClipboardText(core.textLog[ix])
+                        toast("Copied! Now long-press in any app and tap Paste")
+                    }
                 } else if (r.kind == 3) {
                     val bb = core.findBatch(r.ref)
                     if (bb != null) {
@@ -2377,7 +2478,20 @@ class MainActivity : Activity() {
             }
         }
         listView.setOnItemLongClickListener { _, _, pos, _ ->
-            if (pos >= 0 && pos < rows.size && rows[pos].kind == 1) {
+            if (pos >= 0 && pos < rows.size && rows[pos].kind == 5) {
+                val ix = rows[pos].ref.toIntOrNull() ?: -1
+                AlertDialog.Builder(this)
+                    .setTitle("Delete this text?")
+                    .setMessage("It is removed from the saved text list only.")
+                    .setPositiveButton("Delete") { _, _ ->
+                        core.removeTextAt(ix)
+                        lastSig = ""
+                        refresh()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+                true
+            } else if (pos >= 0 && pos < rows.size && rows[pos].kind == 1) {
                 val pid = rows[pos].ref
                 val p = core.peers[pid]
                 if (p != null) {
@@ -2449,6 +2563,15 @@ class MainActivity : Activity() {
             val t = df.format(Date(b.time))
             list.add(Row(3, "⬇  From " + b.from + "  -  " + files.toString() + " file(s), " + texts.toString() + " text  -  " + fmtSize(bytes) + "  -  " + t, b.id))
         }
+        list.add(Row(0, "TEXT LIST (" + core.textLog.size.toString() + ")  -  tap = copy, long-press = delete", ""))
+        if (core.textLog.isEmpty()) {
+            list.add(Row(4, "Received texts are added here one after the other.", ""))
+        }
+        for ((ti, tx) in core.textLog.withIndex()) {
+            var pv = tx.replace("\n", " ")
+            if (pv.length > 80) pv = pv.substring(0, 80) + "..."
+            list.add(Row(5, (ti + 1).toString() + ".  " + pv, ti.toString()))
+        }
         val sb = StringBuilder()
         for (r in list) {
             sb.append(r.kind).append('|').append(r.text).append('|').append(r.ref).append('\n')
@@ -2497,6 +2620,13 @@ class MainActivity : Activity() {
                     tv.setTypeface(null, Typeface.NORMAL)
                     tv.setBackgroundColor(Color.parseColor("#1C2433"))
                     tv.setPadding(dp(12), dp(14), dp(12), dp(14))
+                }
+                5 -> {
+                    tv.textSize = 15f
+                    tv.setTextColor(Color.WHITE)
+                    tv.setTypeface(null, Typeface.NORMAL)
+                    tv.setBackgroundColor(Color.parseColor("#1F2A1F"))
+                    tv.setPadding(dp(12), dp(10), dp(12), dp(10))
                 }
                 else -> {
                     tv.textSize = 13f
@@ -2552,6 +2682,21 @@ class MainActivity : Activity() {
                 }
             }
             core.copyFiles(uris, ArrayList<String>())
+        } else if (requestCode == REQ_SAVE_TEXTS) {
+            val u = data.data
+            if (u != null) {
+                try {
+                    val os = contentResolver.openOutputStream(u, "wt")
+                    if (os != null) {
+                        os.use { it.write(core.textLogAsString().toByteArray(Charsets.UTF_8)) }
+                        toast("Saved " + core.textLog.size.toString() + " text(s)")
+                    } else {
+                        toast("Could not save the file")
+                    }
+                } catch (e: Exception) {
+                    toast("Save failed: " + e.message)
+                }
+            }
         } else if (requestCode == REQ_FOLDER) {
             val u = data.data
             if (u != null) {
@@ -2627,6 +2772,40 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             toast("Cannot read clipboard")
         }
+    }
+
+    // Opens Android's "save as" screen: you choose the place and type the file name.
+    private fun saveTextsDialog() {
+        if (core.textLog.isEmpty()) {
+            toast("No texts to save yet")
+            return
+        }
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "text/plain"
+        i.putExtra(Intent.EXTRA_TITLE, "clipboard_texts.txt")
+        try {
+            startActivityForResult(i, REQ_SAVE_TEXTS)
+        } catch (e: Exception) {
+            toast("Cannot open the save screen")
+        }
+    }
+
+    private fun clearTextsDialog() {
+        if (core.textLog.isEmpty()) {
+            toast("Text list is already empty")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Clear all texts?")
+            .setMessage("This removes all " + core.textLog.size.toString() + " text(s) from the list. Use Save Texts first if you want to keep them.")
+            .setPositiveButton("Clear") { _, _ ->
+                core.clearTextLog()
+                lastSig = ""
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun nameDialog() {
@@ -2828,3 +3007,4 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 }
+
